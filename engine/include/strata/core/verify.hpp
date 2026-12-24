@@ -538,6 +538,10 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    const float* head_input(int row) const {
+        if (next_) return next_->head_input(row);
+        return head_mixed_ ? head_mixed_ + static_cast<size_t>(row) * g_->n_embd : nullptr;
+    }
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
     /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input`: each id names the block input of the layer
     /// after it (after the hyper-connection mix and per-stream norm, before attention: the RadixArk/Qwen4 tap) instead of the layer's own

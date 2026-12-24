@@ -103,6 +103,8 @@
 #include "strata/program/slot_slim.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/dspine2_target.hpp"
+#include "dspine2_short.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/pf_alias.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
@@ -17657,6 +17659,20 @@ int main(int argc, char** argv) {
             return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
         };
         auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
+#if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
+        namespace dsp = strata::core::dspine2;
+        const char* const dsp_socket = ::strata::program::RuntimeConfig::value("STRATA_DSPINE2_SOCKET");
+        const bool use_dsp = dsp_socket != nullptr && dsp_socket[0] != '\0';
+        if (use_dsp && (g.family != strata::ModelFamily::Qwen4Exp || use_mtp || use_df2 ||
+                        o.batch > 0 || o.pipeline_windows > 0 || stages.size() != 3 ||
+                        o.spec != dsp::kVerifyRows || o.max_context > dsp::kShortQsaCells ||
+                        o.suffix_draft > 0 || o.lookup_chain > 0)) {
+            std::fprintf(stderr, "DSpine2 requires serial Qwen4 on four stages, private FP16 KV, spec 8, max context <=2048 and no other drafter\n");
+            return 2;
+        }
+        const std::vector<int> dsp_taps(dsp::kShortBlockInputTaps.begin(), dsp::kShortBlockInputTaps.end());
+#endif
+
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
         // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
         if (n_stages > 1 && o.spec > strata::kernels::kVerifyNarrowT) {
@@ -17803,6 +17819,10 @@ int main(int argc, char** argv) {
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
+#if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
+                if (use_dsp) stage_ver(st).set_taps(dsp_taps, true);
+#endif
+
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap_block);   // (stage 0 gets its taps below, as on one card)
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
@@ -32332,6 +32352,19 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
+#if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
+            std::unique_ptr<strata::program::Dspine2Short> dspine;
+            int dsp_next_rows = 1;
+            if (use_dsp) {
+                if (req_temperature > 0.0f || req_mask || linear_on || batch_direct_slot ||
+                    !req_imgs.empty() || (int64_t) (p + max_new + 1) > dsp::kShortQsaCells) {
+                    std::printf("ERR DSpine2 requires an unmasked greedy text request with <=2048 total tokens\n");
+                    return 1;
+                }
+                dspine = std::make_unique<strata::program::Dspine2Short>();
+            }
+#endif
+
             std::vector<float> dprob(DS, 0.0f);
             std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
             // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
@@ -34627,6 +34660,13 @@ int main(int argc, char** argv) {
 #endif
                 int T_mtp = T;
                 T += chain_n;
+#if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
+                if (dspine) {
+                    T = dsp_next_rows;
+                    T_mtp = T;
+                }
+#endif
+
                 if (batch_direct_slot && T > direct_decode_cap) {
                     T = direct_decode_cap;
                     T_mtp = std::min(T_mtp, T);
@@ -35122,7 +35162,80 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+                // A fork-only probe: borrow descriptors after the first short linear solo commit.
+                // This does not read tokens, activations or device buffers.
+                static const bool dspine2_target_probe = [] {
+                    const char* setting = ::strata::program::RuntimeConfig::value("STRATA_DSPINE2_TARGET_PROBE");
+                    return setting != nullptr && std::strcmp(setting, "1") == 0;
+                }();
+                static bool dspine2_target_reported = false;
+                if (dspine2_target_probe && !dspine2_target_reported && !batch_direct_slot
+                    && !srv_round_tree && !merged && p >= 0
+                    && p + a + 1 <= strata::core::dspine2::kShortQsaCells) {
+                    namespace dsp = strata::core::dspine2;
+                    dspine2_target_reported = true;
+                    std::string probe_error;
+                    std::vector<dsp::TargetStage> target_stages;
+                    dsp::TargetState target;
+                    dsp::ShortTargetPlan plan;
+                    if (ver.wait_commit(probe_error)) {
+                        target_stages.push_back(dsp::session_target_stage(g, ss, primary_device));
+                        for (const auto& stage : stages) {
+                            target_stages.push_back(dsp::session_target_stage(g, stage->ss, stage->dev));
+                        }
+                        if (dsp::qwen4_target_state(g, target_stages, p + a + 1, target, probe_error)) {
+                            std::array<dsp::ShortQsaStorage, dsp::kQsaLayers.size()> storage{};
+                            for (size_t i = 0; i < storage.size(); ++i) {
+                                storage[i] = dsp::short_qsa_storage(target.qsa[i]);
+                            }
+                            if (dsp::qwen4_short_target_plan(target, storage, p, {p, a + 1}, plan, probe_error)) {
+                                std::fprintf(stderr,
+                                             "strata DSpine2 target probe: ready cells=%lld verifier_row=%d qsa=5 gdn=2 stages=%zu\n",
+                                             (long long) plan.cells, plan.last_committed_row, target_stages.size());
+                            }
+                        }
+                    }
+                    if (!probe_error.empty()) {
+                        std::fprintf(stderr, "strata DSpine2 target probe: %s\n", probe_error.c_str());
+                    }
+                }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
+#if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
+                if (dspine) {
+                    dsp_next_rows = 1;
+                    const int64_t remaining = cap_now() - produced_n - a - 1;
+                    if (remaining > 0) {
+                        if (!dspine->record(ver, a + 1, err)) {
+                            if (adapt_thr.joinable()) adapt_thr.join();
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (dspine->ready() && remaining > 1) {
+                            std::vector<dsp::TargetStage> target_stages;
+                            target_stages.push_back(dsp::session_target_stage(g, ss, primary_device));
+                            for (const auto& stage : stages)
+                                target_stages.push_back(dsp::session_target_stage(g, stage->ss, stage->dev));
+                            dsp::TargetState target;
+                            dsp::ShortTargetPlan plan;
+                            const bool found = dsp::qwen4_target_state(g, target_stages, p + a + 1, target, err);
+                            std::array<dsp::ShortQsaStorage, dsp::kQsaLayers.size()> storage{};
+                            if (found)
+                                for (size_t i = 0; i < storage.size(); ++i)
+                                    storage[i] = dsp::short_qsa_storage(target.qsa[i]);
+                            if (!found || !dsp::qwen4_short_target_plan(target, storage, p, {p, a + 1}, plan, err) ||
+                                !dspine->draft(dsp_socket, target, plan, ver, stages.back()->dev, outv[a], drafts.data(), err)) {
+                                if (adapt_thr.joinable()) adapt_thr.join();
+                                std::printf("ERR %s\n", err.c_str());
+                                return 1;
+                            }
+                            dsp_next_rows = (int) std::min<int64_t>({dsp::kVerifyRows, remaining, o.max_context - plan.cells});
+                        }
+                    }
+                    if (T > 1)
+                        std::fprintf(stderr, "strata DSpine2 verified: cells=%lld accepted=%d offered=%d\n",
+                                     (long long) p, a, T - 1);
+                }
+#endif
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
