@@ -14,6 +14,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <vector>
+#include <memory>
+#include "dspine2_gpu.hpp"
 
 namespace strata::program {
 class Dspine2Short {
@@ -24,6 +26,7 @@ class Dspine2Short {
     static constexpr int32_t magic = 0x32505344;
 
     std::array<float, 3 * tap_row> boundary_{};
+    std::unique_ptr<Dspine2Gpu> gpu_;
     int boundary_rows_ = 0;
 
     static bool transfer(int fd, void* data, size_t bytes, bool write) {
@@ -47,9 +50,12 @@ class Dspine2Short {
     }
 
 public:
-    bool ready() const { return boundary_rows_ == 3; }
+    explicit Dspine2Short(int gpu = -1) { if (gpu >= 0) gpu_ = std::make_unique<Dspine2Gpu>(gpu); }
+    bool ready() const { return gpu_ ? gpu_->ready() : boundary_rows_ == 3; }
+    const int32_t* device_proposals() const { return gpu_ ? gpu_->proposals() : nullptr; }
 
     bool record(core::Verifier& ver, int kept, std::string& err) {
+        if (gpu_) return gpu_->record(ver, kept, err);
         if (!ver.tapping_chain() || ver.tap_total() != 7) { err = "DSpine2 target taps are incomplete"; return false; }
         if (!ver.wait_commit(err)) return false;
         int new_rows = std::min(kept, 3);
@@ -63,7 +69,8 @@ public:
 
     bool draft(const char* path, const core::dspine2::TargetState& state,
                const core::dspine2::ShortTargetPlan& plan, const core::Verifier& ver, int head_device,
-               int32_t anchor, int32_t* tokens, std::string& err) const {
+               int32_t anchor, int32_t* tokens, std::string& err) {
+        if (gpu_) return gpu_->draft(path, state, plan, ver, head_device, anchor, tokens, err);
         std::array<float, hidden> h{};
         auto* input = ver.head_input(plan.last_committed_row);
         if (!input) { err = "DSpine2 target has no final mixer output"; return false; }

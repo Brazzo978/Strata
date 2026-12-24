@@ -571,11 +571,18 @@ public:
     /// on landing_device) then waits on an event of each, so the host does not block.  Bytes are copied as they are (no conversion).
     /// The same into pinned HOST memory ([rows][tap_total()][n_embd] floats at `dst`): the rows are final when this returns (the stages' tap streams are synchronised).
     bool gather_taps_host(float* dst, int row0, int rows, std::string& err);
-    bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
+    bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err, bool direct_peer = false);
     /// STRATA_SPLIT_DFLASH2 (opt-in, off by default): arm earlier stages of a layer split to forward their tap rows
     /// asynchronously into the final (head) stage's DFlash2 landing buffer right at stage boundary handoff, overlapping
     /// the tap copies with later stages' compute.  Propagates along the verifier chain; nullptr disables.
     void set_split_tap_forward(float* landing, int landing_device);
+    void enable_device_proposal_tokens() { device_proposal_tokens_ = true; }
+    void set_device_proposals(const int32_t* ids, int device) {
+        device_proposals_ = ids;
+        proposals_device_ = device;
+        if (next_) next_->set_device_proposals(ids, device);
+    }
+
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -901,6 +908,12 @@ private:
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    bool stage_device_tokens(int T, std::string& err);
+    bool device_proposal_tokens_ = false;
+    int32_t* device_tokens_ = nullptr;
+    const int32_t* device_proposals_ = nullptr;
+    int proposals_device_ = -1;
+
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);

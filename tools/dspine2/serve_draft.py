@@ -88,6 +88,9 @@ def serve(args):
     model = DSpine2Reference(args.checkpoint, tables["token_embd.weight"],
                              tables["output.weight"], device=args.device)
     del tables
+    if args.wy7:
+        from gpu_draft import NativeWY7, serve_connection
+        model.native_wy7 = NativeWY7(args.wy7)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(args.socket))
         try:
@@ -98,6 +101,9 @@ def serve(args):
                     connection, _ = listener.accept()
                     with connection:
                         connection.settimeout(30)
+                        if args.wy7:
+                            serve_connection(connection, model, read_exact)
+                            continue
                         state = inputs(connection, model.device)
                         start = time.perf_counter()
                         result = model.draft(state)
@@ -119,8 +125,10 @@ worker.add_argument("tables", type=Path)
 worker.add_argument("socket", type=Path)
 worker.add_argument("--device", default="cuda")
 worker.add_argument("--threads", type=int, default=4)
-args = parser.parse_args()
-if args.action == "export-tables":
-    export_tables(args.gguf, args.output)
-else:
-    serve(args)
+worker.add_argument("--wy7", type=Path)
+if __name__ == "__main__":
+    args = parser.parse_args()
+    if args.action == "export-tables":
+        export_tables(args.gguf, args.output)
+    else:
+        serve(args)

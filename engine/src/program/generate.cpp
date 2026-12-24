@@ -17671,6 +17671,27 @@ int main(int argc, char** argv) {
             return 2;
         }
         const std::vector<int> dsp_taps(dsp::kShortBlockInputTaps.begin(), dsp::kShortBlockInputTaps.end());
+        const char* const dsp_gpu_env = ::strata::program::RuntimeConfig::value("STRATA_DSPINE2_GPU");
+        const bool dsp_gpu = use_dsp && dsp_gpu_env && std::strcmp(dsp_gpu_env, "1") == 0;
+        const int dsp_device = dsp_gpu ? stages.back()->dev : -1;
+        if (dsp_gpu) {
+            std::vector<int> peers{primary_device};
+            for (const auto& stage : stages) if (stage->dev != dsp_device) peers.push_back(stage->dev);
+            for (const int peer : peers) {
+                for (const auto& pair : {std::pair{peer, dsp_device}, std::pair{dsp_device, peer}}) {
+                    const strata::core::OnDevice on(pair.first);
+                    int supported = 0;
+                    auto ec = cudaDeviceCanAccessPeer(&supported, pair.first, pair.second);
+                    if (ec == cudaSuccess && supported) ec = cudaDeviceEnablePeerAccess(pair.second, 0);
+                    if (ec == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); ec = cudaSuccess; }
+                    if (ec != cudaSuccess || !supported) {
+                        std::fprintf(stderr, "DSpine2 GPU requires peer access between CUDA%d and CUDA%d: %s\n",
+                                     pair.first, pair.second, cudaGetErrorString(ec));
+                        return 2;
+                    }
+                }
+            }
+        }
 #endif
 
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
@@ -17821,6 +17842,7 @@ int main(int argc, char** argv) {
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
                 if (use_dsp) stage_ver(st).set_taps(dsp_taps, true);
+                if (dsp_gpu) stage_ver(st).enable_device_proposal_tokens();
 #endif
 
 #if defined(STRATA_HAVE_DFLASH2)
@@ -32361,7 +32383,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR DSpine2 requires an unmasked greedy text request with <=2048 total tokens\n");
                     return 1;
                 }
-                dspine = std::make_unique<strata::program::Dspine2Short>();
+                dspine = std::make_unique<strata::program::Dspine2Short>(dsp_device);
             }
 #endif
 
@@ -34961,6 +34983,9 @@ int main(int argc, char** argv) {
                     return gen_ticket.id!=0;
                 };
                 if(!reserve_gen()){std::printf("ERR serial draft reservation\n");return 1;}
+#if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
+                if (dsp_gpu) ver.set_device_proposals(T > 1 && !merged ? dspine->device_proposals() : nullptr, dsp_device);
+#endif
                 bool run_ok = false;
                 const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
                 auto verify_direct = [&] {
@@ -34975,6 +35000,9 @@ int main(int argc, char** argv) {
                     run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
                                             : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }
+#if defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP)
+                if (dsp_gpu) ver.set_device_proposals(nullptr, -1);
+#endif
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;

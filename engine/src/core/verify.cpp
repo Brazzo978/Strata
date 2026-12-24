@@ -1221,7 +1221,7 @@ void Verifier::forward_stage_taps(int rows, bool wait_cs) {
     tap_fwd_rows_ = rows;
 }
 
-bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err) {
+bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err, bool direct_peer) {
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
     for (Verifier* v = this; v != nullptr; v = v->next_) {
@@ -1249,7 +1249,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            if (v->device_ != landing_device && !strata::core::p2p_topology_safe(v->device_, landing_device)) {
+            if (!direct_peer && v->device_ != landing_device && !strata::core::p2p_topology_safe(v->device_, landing_device)) {
                 const size_t row_bytes = (size_t) (nv * N) * 4;
                 std::vector<uint8_t> stage((size_t) rows * row_bytes);
                 for (int r = 0; r < rows; ++r) {
@@ -1710,6 +1710,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             ple_key_ = ls.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = ls.take<float>(T * N);
         };
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
+        if (device_proposal_tokens_) device_tokens_ = b.take<int32_t>(T);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
 #ifdef STRATA_WITH_LOOP
@@ -2633,7 +2634,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
-    copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    copy_i32_from_mapped(tok_, device_tokens_ ? device_tokens_ : m_tok_, T, cs);
     if (tree_rec_) {
         copy_i32_from_mapped(d_tree_parent_, m_tree_parent_, 2 * kTreeCap, cs);
         copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_tree_anc_),
@@ -6595,6 +6596,20 @@ bool Verifier::chain_overlap() const {
            next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
 }
 
+bool Verifier::stage_device_tokens(int T, std::string& err) {
+    if (!device_tokens_) return true;
+    const int on_host = device_proposals_ ? 1 : T;
+    auto status = cudaMemcpyAsync(device_tokens_, h_tok_, on_host * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+    if (status == cudaSuccess && device_proposals_ && T > 1) {
+        status = device_ == proposals_device_
+            ? cudaMemcpyAsync(device_tokens_ + 1, device_proposals_, (T - 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_)
+            : cudaMemcpyPeerAsync(device_tokens_ + 1, device_, device_proposals_, proposals_device_, (T - 1) * sizeof(int32_t), cs_);
+    }
+    if (status == cudaSuccess) return true;
+    err = std::string("verify: device draft token staging: ") + cudaGetErrorString(status);
+    return false;
+}
+
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
@@ -6606,6 +6621,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (ss_->shared_kv && !shared_kv_prepare_write(*ss_, pos0, T, (void*) cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
     stage_inputs(T, tokens, pos0);
+    if (!stage_device_tokens(T, err)) return false;
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW-PRE", -1, -1, pos0 * 16 + T);
@@ -6767,6 +6783,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
+    if (!pre && !stage_device_tokens(T, err)) return false;
     staged_ = false;
 #ifdef STRATA_WITH_LOOP
     const bool do_ple = ss.ple.ready() && ple_stage() && (cvis == nullptr || cvis->ple);

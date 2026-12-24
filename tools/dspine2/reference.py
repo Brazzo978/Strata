@@ -56,11 +56,12 @@ class DraftInputs:
     state: Dict[int, torch.Tensor]  # layer -> [32, 128 (v), 128 (k)] FP32
     keys: Dict[int, torch.Tensor]  # layer -> [n, 2, 256]
     values: Dict[int, torch.Tensor]  # layer -> [n, 2, 256]
+    native_state: Optional[Dict[int, torch.Tensor]] = None  # Strata [K,Hv,V] allocation
 
 
 @dataclass
 class DraftOutputs:
-    tokens: list
+    tokens: list | torch.Tensor
     candidates: torch.Tensor  # [7, K] pass-1 candidate ids
     scores: torch.Tensor  # [7, K] the tail's rescored edges of each step (at its own candidates)
     extras: dict = field(default_factory=dict)
@@ -74,6 +75,7 @@ class DSpine2Reference:
         from safetensors.torch import load_file
 
         self.device = torch.device(device)
+        self.native_wy7 = None
         raw = load_file(str(Path(checkpoint) / "model.safetensors"))
         self.w: Dict[str, torch.Tensor] = {}
         for name, t in raw.items():
@@ -144,6 +146,29 @@ class DSpine2Reference:
                         kn[..., 64:]], -1)  # [7, 2, 256]
         sink = w[p + "sink_logits"].float()
         keys, values = inp.keys[layer].float(), inp.values[layer].float()  # [n, 2, 256]
+        if self.native_wy7 is not None:
+            query = qr.reshape(B, 2, 8, 256).permute(1, 2, 0, 3)
+            k_pre = keys.transpose(0, 1)[:, None]
+            v_pre = values.transpose(0, 1)[:, None]
+            score = (query @ k_pre.transpose(-1, -2)) / 16.0
+            lse_pre = torch.logsumexp(score, -1)
+            o_pre = torch.softmax(score, -1) @ v_pre
+            k_block = kr.transpose(0, 1)[:, None]
+            v_block = v_all.transpose(0, 1)[:, None]
+            score = (query @ k_block.transpose(-1, -2)) / 16.0
+            score = score.masked_fill(torch.ones(B, B, dtype=torch.bool, device=self.device).triu(1), -float("inf"))
+            lse_block = torch.logsumexp(score, -1)
+            o_block = torch.softmax(score, -1) @ v_block
+            lse_kv = torch.logaddexp(lse_pre, lse_block)
+            log_sink = sink.reshape(2, 8, 1)
+            lse_all = torch.logaddexp(lse_kv, log_sink)
+            out = (torch.exp(lse_pre - lse_all)[..., None] * o_pre
+                   + torch.exp(lse_block - lse_all)[..., None] * o_block)
+            out = out.permute(2, 0, 1, 3).reshape(B, 16, 256)
+            ao = bf(out * torch.sigmoid(gate))
+            stats = torch.cat((torch.sigmoid(log_sink - lse_kv).reshape(16, B).t(),
+                               (2.0 * torch.sigmoid(0.2 * lse_kv) - 1.0).reshape(16, B).t()), -1)
+            return ao.reshape(B, 16 * 256), stats
         ao = torch.zeros(B, 16, 256, device=self.device)
         stats = torch.zeros(B, 32, device=self.device)
         for h in range(16):
@@ -183,6 +208,9 @@ class DSpine2Reference:
 
         def conv(cur, bnd_rows, cw):  # cur [7, nh, 128], bnd [3, nh, 128], cw [nh, 128, 4]
             seq = torch.cat([bnd_rows * valid[:, None, None], cur], 0)  # [10, nh, 128]
+            if self.native_wy7 is not None:
+                x = (seq.unfold(0, 4, 1) * cw).sum(-1)
+                return x * torch.sigmoid(x)
             out = []
             for s in range(B):
                 win = seq[s:s + 4]  # t-3 .. t
@@ -213,6 +241,10 @@ class DSpine2Reference:
             x_sp = a + w[p + "dt_bias"].float()
             g = -torch.exp(w[p + "A_log"].float()) * F.softplus(x_sp)  # [7, 32]
             beta = torch.sigmoid(b)
+            if self.native_wy7 is not None:
+                o = self.native_wy7(q, k, v, g, beta, inp.native_state[layer])
+                nw = w[p + "norm.weight"].float()
+                return bf(rms(o, nw, EPS) * torch.sigmoid(z)).reshape(B, 32 * 128)
             o = torch.zeros(B, 32, 128, device=self.device)
             for h in range(32):
                 Sh = S[h]  # [v, k]
@@ -247,7 +279,9 @@ class DSpine2Reference:
         h_fused = bf(h_prev + lin(aux_lat, f("aux_fusion.up.weight")))
         e_n = lambda wn: bf(rms(e_a, f(wn)))
         h_n = lambda wn: bf(rms(h_fused, f(wn)))
-        anc_rms = math.sqrt(max(float((e_a * e_a).mean()), 1e-6))
+        anchor_ms = (e_a * e_a).mean()
+        anc_rms = (anchor_ms.clamp_min(1e-6).sqrt() if self.native_wy7 is not None
+                   else math.sqrt(max(float(anchor_ms), 1e-6)))
         mtp_delta = lin(torch.cat([e_n("mtp_slot0.enorm.weight"), h_n("mtp_slot0.hnorm.weight")]), self.mtp_eh)
         si_lat = bf(F.silu(lin(torch.cat([e_n("slot_init.enorm.weight"), h_n("slot_init.hnorm.weight")]),
                                f("slot_init.down.weight")))).view(6, 512)
@@ -354,7 +388,10 @@ class DSpine2Reference:
             u_mod = bf(u * (1.0 + torch.tanh(cx)))
             wproj = lin(u_mod, f(bp + f"write_projs.{hop}.weight"))
             rmsh = torch.sqrt(torch.clamp((h * h).mean(-1, keepdim=True), min=1e-30))
-            h = bf(h + rmsh * float(f(bp + "write_scales")[hop]) * wproj)
+            write_scale = f(bp + "write_scales")[hop]
+            if self.native_wy7 is None:
+                write_scale = float(write_scale)
+            h = bf(h + rmsh * write_scale * wproj)
             h = bf(h + ctx_delta[li + 1][None])
             hn = bf(rms(h, f(f"layers.{li + 1}.input_layernorm.weight")))
             steer_w = bf(f(bp + f"steer_out_projs.{hop}.weight") * f(bp + "steer_scales")[hop])
@@ -369,13 +406,17 @@ class DSpine2Reference:
         tp = "tail_corrector."
         w_gu = torch.cat([f(tp + "gate_proj.weight"), f(tp + "up_proj.weight")])
         w_qkv = torch.cat([f(tp + "pfx_q.weight"), f(tp + "pfx_k.weight"), f(tp + "pfx_v.weight")])
-        cur = inp.anchor
+        cur = (torch.tensor([inp.anchor], device=self.device) if self.native_wy7 is not None else inp.anchor)
         out, step_scores = [], []
         tk = torch.zeros(B, 16, 128, device=self.device)
         tv = torch.zeros(B, 16, 128, device=self.device)
         for s in range(B):
-            e = self.embed[cur].float()
-            wr = self.head[cur].float()
+            if self.native_wy7 is not None:
+                e = self.embed.index_select(0, cur)[0].float()
+                wr = self.head.index_select(0, cur)[0].float()
+            else:
+                e = self.embed[cur].float()
+                wr = self.head[cur].float()
             en = bf(rms(e, f(tp + "embed_norm.weight")))
             wn = bf(rms(wr, f(tp + "lm_norm.weight")))
             diff = bf(e - e_in_last[s])
@@ -401,11 +442,13 @@ class DSpine2Reference:
             ids = cand[s]
             sc = self.head[ids].float() @ x
             step_scores.append(sc)
-            if temperature <= 0.0:
+            if self.native_wy7 is not None:
+                cur = ids.gather(0, torch.argmax(sc, dim=0, keepdim=True))
+            elif temperature <= 0.0:
                 cur = int(ids[int(torch.argmax(sc))])
             else:
                 probs = torch.softmax(sc / temperature, -1)
                 cur = int(ids[int(torch.multinomial(probs, 1))])
             out.append(cur)
-        return DraftOutputs(tokens=out, candidates=cand, scores=torch.stack(step_scores),
+        return DraftOutputs(tokens=torch.cat(out) if self.native_wy7 is not None else out, candidates=cand, scores=torch.stack(step_scores),
                             extras={"h_raw": h_raw, "p1": None})
