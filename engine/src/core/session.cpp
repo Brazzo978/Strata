@@ -1,5 +1,6 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/core/dspine2_target.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -102,6 +103,24 @@ bool prepare_e12_graph_scratch(const SessionState& s, int& out_dev, void*& out_t
 
 void session_set_slot_gdn_elastic(bool enabled) { g_slot_gdn_elastic = enabled; }
 bool session_slot_gdn_elastic() { return g_slot_gdn_elastic; }
+
+dspine2::TargetStage dspine2::session_target_stage(const ModelGeometry& geometry, const SessionState& session,
+                                                   int device) {
+    const auto* recurrent = !session.meta_only && !session.gdn_defer && session_gdn_elastic_is_mapped(session)
+                                ? session.gdn_state : nullptr;
+    return {device, session.layer_lo, session.layer_hi, session.max_cells,
+            session.meta_only ? nullptr : session.qsa_states, session.qsa_ord0, session.qsa_alloc,
+            recurrent, session.gdn_ord0, session.gdn_alloc, gdn_state_floats(geometry)};
+}
+
+dspine2::ShortQsaStorage dspine2::short_qsa_storage(const QsaView& view) {
+    if (view.states == nullptr || view.ordinal < 0 || view.ordinal >= 10 || view.device < 0) return {};
+    const QsaState& state = view.states[view.ordinal];
+    if (state.storage != memory::KvFormat::Fp16 || state.kv_mode != 0 || state.kv_elastic >= 0 ||
+        state.kv_rot || state.kv_q4 || state.kv_int8 || state.kv_hybrid || state.shared_kv ||
+        state.n_slots != state.n_pages || state.page_table == nullptr) return {};
+    return {state.k_pool, state.v_pool, state.max_cells, state.n_pages, view};
+}
 
 bool session_gdn_elastic_is_mapped(const SessionState& s) {
     if (s.gdn_vmm_idx < 0) return true;
